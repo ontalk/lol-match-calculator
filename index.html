@@ -37,13 +37,11 @@
         .team-box { border: 1px solid #ccc; padding: 15px; width: 50%; border-radius: 8px; box-sizing: border-box; background: #fdfdfd; min-height: 200px; }
         .empty-team { text-align: center; color: #9ca3af; margin-top: 30px; font-style: italic; }
         .loading-text { text-align: center; color: #3b82f6; font-weight: bold; margin-top: 30px; animation: pulse 1.5s infinite; }
-        .error-box { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 12px; border-radius: 6px; margin-bottom: 15px; display: none; white-space: pre-line; }
         
         @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.5; } 100% { opacity: 1; } }
     </style>
 </head>
 <body>
-    <div id="errorBox" class="error-box"></div>
 
     <h1>🎮 롤 내전 실시간 팀 매니저</h1>
 
@@ -109,30 +107,9 @@
             })
             .subscribe();
 
-        function showError(message, detail = '') {
-            console.error(message, detail);
-            const errorBox = document.getElementById('errorBox');
-            errorBox.style.display = 'block';
-            errorBox.innerText = detail ? `${message}\n${detail}` : message;
-        }
-
-        function clearError() {
-            const errorBox = document.getElementById('errorBox');
-            errorBox.style.display = 'none';
-            errorBox.innerText = '';
-        }
-
         async function loadPlayers() {
             const { data, error } = await supabase.from('players').select('*').order('mmr', { ascending: false });
-            if (error) {
-                showError(
-                    'Supabase에서 선수 명단을 불러오지 못했습니다.',
-                    `${error.code || 'NO_CODE'}: ${error.message || JSON.stringify(error)}`
-                );
-                return;
-            }
-            clearError();
-            if (data) {
+            if (!error && data) {
                 renderLists(data);
                 renderTeams(data); // 🌟 팀 매칭 결과도 DB에서 읽어와서 그립니다!
             }
