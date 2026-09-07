@@ -215,6 +215,22 @@
         let participatingPlayers = [];
         let allPlayersCache = [];
 
+        /* ===== 주 포지션 설정 (같은 포지션끼리는 같은 팀 배정 금지) ===== */
+        const POSITION_OPTIONS = [
+            { value: 'top',    label: '🗡️ 탑' },
+            { value: 'jungle', label: '🌿 정글' },
+            { value: 'mid',    label: '✨ 미드' },
+            { value: 'adc',    label: '🏹 원딜' },
+            { value: 'sup',    label: '🛡️ 서폿' },
+            { value: 'any',    label: '❔ 아무거나' },
+        ];
+        const POSITION_LABELS = Object.fromEntries(POSITION_OPTIONS.map(o => [o.value, o.label]));
+
+        // 실제 포지션 제약이 있는 값(top/jungle/mid/adc/sup)이면 반환, '아무거나' 등은 null
+        function constrainedPosition(p) {
+            return (p.position && p.position !== 'any' && POSITION_LABELS[p.position]) ? p.position : null;
+        }
+
         /* ===== 기존 Supabase Realtime 동기화 ===== */
         supabase
             .channel('public:players')
@@ -240,8 +256,9 @@
             document.getElementById('scoreB').innerText = sumB;
 
             if (teamA.length > 0) {
-                document.getElementById('listA').innerHTML = teamA.map(p => `<li>${p.name} (${p.mmr}점)</li>`).join('');
-                document.getElementById('listB').innerHTML = teamB.map(p => `<li>${p.name} (${p.mmr}점)</li>`).join('');
+                const posBadge = p => (p.position && p.position !== 'any' && POSITION_LABELS[p.position]) ? ` <small>${POSITION_LABELS[p.position]}</small>` : '';
+                document.getElementById('listA').innerHTML = teamA.map(p => `<li>${p.name} (${p.mmr}점)${posBadge(p)}</li>`).join('');
+                document.getElementById('listB').innerHTML = teamB.map(p => `<li>${p.name} (${p.mmr}점)${posBadge(p)}</li>`).join('');
             } else {
                 document.getElementById('listA').innerHTML = '<li class="empty-team">팀을 나누면 여기에 결과가 표시됩니다.</li>';
                 document.getElementById('listB').innerHTML = '<li class="empty-team">팀을 나누면 여기에 결과가 표시됩니다.</li>';
@@ -264,6 +281,9 @@
                     <li>
                         <span class="player-info"><strong>${p.name}</strong> (${p.mmr}점)</span>
                         <div class="btn-group">
+                            <select onchange="window.changePosition(${p.id}, this.value)" style="padding: 5px; border-radius: 4px; border: 1px solid #ccc; max-width: 110px;" title="주 포지션: 같은 포지션끼리는 같은 팀에 배정되지 않습니다.">
+                                ${POSITION_OPTIONS.map(o => `<option value="${o.value}" ${(p.position || 'any') === o.value ? 'selected' : ''}>${o.label}</option>`).join('')}
+                            </select>
                             <select onchange="window.changeLock(${p.id}, this.value)" style="padding: 5px; border-radius: 4px; border: 1px solid #ccc;">
                                 <option value="none" ${p.lock_team === 'none' || !p.lock_team ? 'selected' : ''}>🎲 랜덤</option>
                                 <option value="A" ${p.lock_team === 'A' ? 'selected' : ''}>🔵 A고정</option>
@@ -306,6 +326,11 @@
 
         window.changeLock = async function(id, value) {
             await supabase.from('players').update({ lock_team: value }).eq('id', id);
+        }
+
+        window.changePosition = async function(id, value) {
+            const { error } = await supabase.from('players').update({ position: value }).eq('id', id);
+            if (error) alert(`포지션 저장 실패: ${error.message}\nSupabase SQL Editor에서 position 컬럼 추가 스크립트(add_position_column.sql)를 먼저 실행해주세요.`);
         }
 
         window.editPlayer = async function(id, name, currentMmr) {
@@ -379,58 +404,119 @@
             await supabase.from('players').delete().eq('id', id);
         }
 
-        window.makeTeams = async function() {
-            if (participatingPlayers.length !== 10) {
-                return alert(`현재 참가자가 ${participatingPlayers.length}명입니다. 정확히 10명이 모여야 팀을 나눌 수 있습니다!`);
-            }
-            const totalPlayers = participatingPlayers.length;
+        /* ===== 팀 편성 계산 (DB 기록 전 순수 계산 함수) =====
+         * 규칙:
+         *  1) A고정 / B고정은 무조건 존중
+         *  2) 같은 주 포지션(탑/정글/미드/원딜/서폿)끼리는 절대 같은 팀 금지 → A/B에 한 명씩
+         *  3) 10점 선수는 두 팀에 균등 분배 (기존 규칙 유지)
+         *  4) 위 조건을 모두 만족하는 조합 중 MMR 합 차이가 가장 작은 조합 선택
+         */
+        function pickTeams(participants) {
+            const totalPlayers = participants.length;
             const targetSize = Math.floor(totalPlayers / 2);
-            const totalScore = participatingPlayers.reduce((sum, p) => sum + p.mmr, 0);
-            const forcedA = participatingPlayers.filter(p => p.lock_team === 'A');
-            const forcedB = participatingPlayers.filter(p => p.lock_team === 'B');
-            const flexible = participatingPlayers.filter(p => p.lock_team === 'none' || !p.lock_team);
-            if (forcedA.length > targetSize) return alert(`A팀 고정 인원(${forcedA.length}명)이 팀 정원(${targetSize}명)을 초과했습니다.`);
-            if (forcedB.length > (totalPlayers - targetSize)) return alert(`B팀 고정 인원(${forcedB.length}명)이 팀 정원(${totalPlayers - targetSize}명)을 초과했습니다.`);
+
+            // 포지션별 참가자 그룹 정리
+            const posGroups = new Map();
+            for (const p of participants) {
+                const pos = constrainedPosition(p);
+                if (!pos) continue;
+                if (!posGroups.has(pos)) posGroups.set(pos, []);
+                posGroups.get(pos).push(p);
+            }
+            for (const [pos, group] of posGroups) {
+                // 사전 검증 1: 같은 포지션이 3명 이상이면 두 팀(각 1명)으로 나눌 수 없음
+                if (group.length > 2) {
+                    const names = group.map(p => p.name).join(', ');
+                    return { error: `${POSITION_LABELS[pos]} 참가자가 ${group.length}명(${names})이라 팀을 나눌 수 없습니다.\n같은 포지션은 A/B팀에 한 명씩만 배치됩니다. 일부 선수의 포지션을 '아무거나'로 바꿔주세요.` };
+                }
+                // 사전 검증 2: 같은 포지션끼리 같은 팀으로 고정된 경우
+                const lockedA = group.filter(p => p.lock_team === 'A');
+                const lockedB = group.filter(p => p.lock_team === 'B');
+                if (lockedA.length > 1) {
+                    return { error: `A팀 고정된 ${POSITION_LABELS[pos]} 선수가 ${lockedA.length}명(${lockedA.map(p => p.name).join(', ')})입니다.\n같은 포지션끼리는 같은 팀에 배정할 수 없습니다.` };
+                }
+                if (lockedB.length > 1) {
+                    return { error: `B팀 고정된 ${POSITION_LABELS[pos]} 선수가 ${lockedB.length}명(${lockedB.map(p => p.name).join(', ')})입니다.\n같은 포지션끼리는 같은 팀에 배정할 수 없습니다.` };
+                }
+            }
+
+            const forcedA = participants.filter(p => p.lock_team === 'A');
+            const forcedB = participants.filter(p => p.lock_team === 'B');
+            const flexible = participants.filter(p => p.lock_team === 'none' || !p.lock_team);
+            if (forcedA.length > targetSize) return { error: `A팀 고정 인원(${forcedA.length}명)이 팀 정원(${targetSize}명)을 초과했습니다.` };
+            if (forcedB.length > (totalPlayers - targetSize)) return { error: `B팀 고정 인원(${forcedB.length}명)이 팀 정원(${totalPlayers - targetSize}명)을 초과했습니다.` };
+
             const needA = targetSize - forcedA.length;
             const forcedASum = forcedA.reduce((sum, p) => sum + p.mmr, 0);
-            const totalTens = participatingPlayers.filter(p => p.mmr === 10).length;
+            const totalScore = participants.reduce((sum, p) => sum + p.mmr, 0);
+            const totalTens = participants.filter(p => p.mmr === 10).length;
             const minTensInA = Math.floor(totalTens / 2);
             const maxTensInA = Math.ceil(totalTens / 2);
+            const forcedAPositions = new Set(forcedA.map(constrainedPosition).filter(Boolean));
+
             let bestDiff = Infinity;
             let bestCombinations = [];
 
-            function dfs(index, chosenFlexible, currentFlexibleSum) {
-                if (chosenFlexible.length === needA) {
-                    const finalTeamA = [...forcedA, ...chosenFlexible];
+            function dfs(index, chosen, currentSum, usedPositions) {
+                if (chosen.length === needA) {
+                    const finalTeamA = [...forcedA, ...chosen];
                     if (totalTens >= 2) {
                         const tensInA = finalTeamA.filter(p => p.mmr === 10).length;
                         if (tensInA < minTensInA || tensInA > maxTensInA) return;
                     }
-                    const sumA = forcedASum + currentFlexibleSum;
-                    const sumB = totalScore - sumA;
-                    const diff = Math.abs(sumA - sumB);
+                    // B팀에도 같은 포지션이 2명 생기면 안 됨 (A팀 중복은 DFS에서 보장)
+                    const aIds = new Set(finalTeamA.map(p => p.id));
+                    const seenB = new Set();
+                    for (const p of participants) {
+                        if (aIds.has(p.id)) continue;
+                        const pos = constrainedPosition(p);
+                        if (!pos) continue;
+                        if (seenB.has(pos)) return;
+                        seenB.add(pos);
+                    }
+                    const sumA = forcedASum + currentSum;
+                    const diff = Math.abs(sumA - (totalScore - sumA));
                     if (diff < bestDiff) { bestDiff = diff; bestCombinations = [finalTeamA]; }
                     else if (diff === bestDiff) { bestCombinations.push(finalTeamA); }
                     return;
                 }
                 if (index >= flexible.length) return;
-                chosenFlexible.push(flexible[index]);
-                dfs(index + 1, chosenFlexible, currentFlexibleSum + flexible[index].mmr);
-                chosenFlexible.pop();
-                if (flexible.length - (index + 1) >= needA - chosenFlexible.length) {
-                    dfs(index + 1, chosenFlexible, currentFlexibleSum);
+                const candidate = flexible[index];
+                const pos = constrainedPosition(candidate);
+                // A팀에 이미 그 포지션이 있으면 이 선수는 A로 못 갑니다 (자동으로 B)
+                if (!pos || !usedPositions.has(pos)) {
+                    chosen.push(candidate);
+                    if (pos) usedPositions.add(pos);
+                    dfs(index + 1, chosen, currentSum + candidate.mmr, usedPositions);
+                    chosen.pop();
+                    if (pos) usedPositions.delete(pos);
+                }
+                if (flexible.length - (index + 1) >= needA - chosen.length) {
+                    dfs(index + 1, chosen, currentSum, usedPositions);
                 }
             }
 
-            dfs(0, [], 0);
+            dfs(0, [], 0, new Set(forcedAPositions));
 
             if (bestCombinations.length === 0) {
-                return alert("고정 조건 및 10점 분리 조건을 만족하면서 인원수를 맞출 수 있는 조합이 없습니다.");
+                return { error: "고정 팀·포지션 중복 방지·10점 분리 조건을 모두 만족하는 조합이 없습니다.\n예) 서포터 2명이 같은 팀으로 고정되었거나, 고정 인원 때문에 포지션을 나눌 수 없는 경우입니다.\n고정 설정이나 포지션을 조정한 뒤 다시 시도해주세요." };
             }
 
             const randomIndex = Math.floor(Math.random() * bestCombinations.length);
             const teamA = bestCombinations[randomIndex];
-            const teamB = participatingPlayers.filter(p => !teamA.some(a => a.id === p.id));
+            const aIds = new Set(teamA.map(p => p.id));
+            const teamB = participants.filter(p => !aIds.has(p.id));
+            return { teamA, teamB };
+        }
+        window.pickTeams = pickTeams; // 콘솔 검증용
+
+        window.makeTeams = async function() {
+            if (participatingPlayers.length !== 10) {
+                return alert(`현재 참가자가 ${participatingPlayers.length}명입니다. 정확히 10명이 모여야 팀을 나눌 수 있습니다!`);
+            }
+            const result = pickTeams(participatingPlayers);
+            if (result.error) return alert(result.error);
+            const { teamA, teamB } = result;
             const teamAIds = teamA.map(p => p.id);
             const teamBIds = teamB.map(p => p.id);
 
