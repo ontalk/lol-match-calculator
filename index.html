@@ -81,18 +81,6 @@
         .loading-text { text-align: center; color: var(--primary); font-weight: 600; margin-top: 40px; animation: pulse 1.5s infinite; }
         @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
         
-        /* ===== 팀 공개 룰렛 연출 ===== */
-        .team-box.spinning { background: #fff; transition: box-shadow 0.2s; }
-        #teamA_box.spinning { box-shadow: 0 0 0 3px rgba(59,130,246,0.18), 0 10px 30px rgba(15,23,42,0.12); }
-        #teamB_box.spinning { box-shadow: 0 0 0 3px rgba(239,68,68,0.18), 0 10px 30px rgba(15,23,42,0.12); }
-        .team-box.spinning h3 { animation: spinPulse 0.45s ease-in-out infinite; }
-        @keyframes spinPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
-        .reel-slot { font-weight: 800; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
-        #teamA_box.spinning .reel-slot { color: var(--primary); }
-        #teamB_box.spinning .reel-slot { color: var(--danger); }
-        .reveal-item { animation: revealPop 0.42s cubic-bezier(0.2, 1.5, 0.3, 1) both; }
-        @keyframes revealPop { 0% { opacity: 0; transform: scale(0.92) translateX(-8px); } 60% { opacity: 1; } 100% { opacity: 1; transform: none; } }
-        
         /* ===== 챔피언 밴(피어리스) 사이드바 스타일 (lol-match-api-calculator 기반) ===== */
         .ban-card { background: #fff; border-radius: 16px; padding: 16px; border: 1px solid var(--slate-200); box-shadow: 0 4px 12px rgba(0,0,0,0.05); display: flex; flex-direction: column; max-height: calc(100vh - 48px); min-height: 0; }
         .ban-card h2 { margin: 0 0 12px; color: var(--slate-900); font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--slate-200); padding-bottom: 10px; flex-shrink: 0; }
@@ -259,96 +247,22 @@
             }
         }
 
-        /* ===== 팀 공개 룰렛 (슬롯머신 연출) =====
-         * 팀 배정이 확정되는 순간 A/B 박스가 약 2.4초간 감속하며 돌다가,
-         * 마지막에 실제 팀원이 하나씩 튀어나옵니다(총 2~3초).
-         */
-        const ROULETTE_DELAYS = [55, 55, 60, 65, 70, 80, 90, 105, 120, 140, 165, 195, 230, 270, 320, 380];
-        const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-        let spinRequested = false;      // 방금 팀 나누기를 눌렀음
-        let spinRunning = false;        // 연출 재생 중
-        let latestTeams = null;         // 연출 중 들어온 최신 결과
-        let lastTeamSignature = null;   // 직전에 그린 배정(중복 연출 방지)
-        let hasPaintedOnce = false;
-
-        function teamSignature(teamA, teamB) {
-            return [...teamA.map(p => `${p.id}A`), ...teamB.map(p => `${p.id}B`)].sort().join(',');
-        }
-
-        function paintTeams(teamA, teamB, reveal = false) {
+        function renderTeams(allPlayers) {
+            const teamA = allPlayers.filter(p => p.assigned_team === 'A').sort((a,b) => b.mmr - a.mmr);
+            const teamB = allPlayers.filter(p => p.assigned_team === 'B').sort((a,b) => b.mmr - a.mmr);
             const sumA = teamA.reduce((s,p) => s + p.mmr, 0);
             const sumB = teamB.reduce((s,p) => s + p.mmr, 0);
             document.getElementById('scoreA').innerText = sumA;
             document.getElementById('scoreB').innerText = sumB;
-            document.getElementById('teamA_box').classList.remove('spinning');
-            document.getElementById('teamB_box').classList.remove('spinning');
 
             if (teamA.length > 0) {
                 const posBadge = p => (p.position && p.position !== 'any' && POSITION_LABELS[p.position]) ? ` <small>${POSITION_LABELS[p.position]}</small>` : '';
-                const item = (p, i) => `<li${reveal ? ` class="reveal-item" style="animation-delay:${i * 70}ms"` : ''}>${p.name} (${p.mmr}점)${posBadge(p)}</li>`;
-                document.getElementById('listA').innerHTML = teamA.map(item).join('');
-                document.getElementById('listB').innerHTML = teamB.map(item).join('');
+                document.getElementById('listA').innerHTML = teamA.map(p => `<li>${p.name} (${p.mmr}점)${posBadge(p)}</li>`).join('');
+                document.getElementById('listB').innerHTML = teamB.map(p => `<li>${p.name} (${p.mmr}점)${posBadge(p)}</li>`).join('');
             } else {
                 document.getElementById('listA').innerHTML = '<li class="empty-team">팀을 나누면 여기에 결과가 표시됩니다.</li>';
                 document.getElementById('listB').innerHTML = '<li class="empty-team">팀을 나누면 여기에 결과가 표시됩니다.</li>';
             }
-
-            lastTeamSignature = teamSignature(teamA, teamB);
-            hasPaintedOnce = true;
-        }
-
-        async function playRoulette(allPlayers) {
-            spinRunning = true;
-            const boxA = document.getElementById('teamA_box');
-            const boxB = document.getElementById('teamB_box');
-            const listA = document.getElementById('listA');
-            const listB = document.getElementById('listB');
-            const scoreAEl = document.getElementById('scoreA');
-            const scoreBEl = document.getElementById('scoreB');
-
-            const pool = allPlayers.filter(p => p.is_participating === true);
-            const names = (pool.length ? pool : allPlayers).map(p => p.name);
-            const totalSum = pool.reduce((s, p) => s + p.mmr, 0) || 50;
-            const randomName = () => escapeHtml(names.length ? names[Math.floor(Math.random() * names.length)] : '???');
-            const jitter = () => Math.max(0, Math.round(totalSum / 2 + (Math.random() * 2 - 1) * 14));
-
-            boxA.classList.add('spinning');
-            boxB.classList.add('spinning');
-
-            for (const delay of ROULETTE_DELAYS) {
-                const reel = Array.from({ length: 5 }, () => `<li class="reel-slot">${randomName()}</li>`).join('');
-                listA.innerHTML = reel;
-                listB.innerHTML = reel;
-                scoreAEl.innerText = jitter();
-                scoreBEl.innerText = jitter();
-                await sleep(delay);
-            }
-
-            spinRequested = false;
-            spinRunning = false;
-            const final = latestTeams || { teamA: [], teamB: [] };
-            paintTeams(final.teamA, final.teamB, true);
-        }
-
-        function renderTeams(allPlayers) {
-            const teamA = allPlayers.filter(p => p.assigned_team === 'A').sort((a,b) => b.mmr - a.mmr);
-            const teamB = allPlayers.filter(p => p.assigned_team === 'B').sort((a,b) => b.mmr - a.mmr);
-            latestTeams = { teamA, teamB };
-
-            // 연출 중 들어온 갱신은 버리지 않고 저장만 해뒀다가, 연출이 끝날 때 최신 결과로 그립니다.
-            if (spinRunning) return;
-
-            const sig = teamSignature(teamA, teamB);
-            const isFullResult = teamA.length === 5 && teamB.length === 5;
-            const isNewResult = isFullResult && hasPaintedOnce && sig !== lastTeamSignature;
-
-            if (spinRequested || isNewResult) {
-                spinRequested = false;
-                playRoulette(allPlayers);
-                return;
-            }
-            paintTeams(teamA, teamB);
         }
 
         function renderLists(allPlayers) {
@@ -609,11 +523,8 @@
             document.getElementById('listA').innerHTML = '<li class="loading-text">매칭 결과를 서버에 기록 중입니다... ⏳</li>';
             document.getElementById('listB').innerHTML = '<li class="loading-text">매칭 결과를 서버에 기록 중입니다... ⏳</li>';
 
-            spinRequested = true; // 다음 렌더에서 룰렛 연출
             await supabase.from('players').update({ assigned_team: 'A' }).in('id', teamAIds);
             await supabase.from('players').update({ assigned_team: 'B' }).in('id', teamBIds);
-            // realtime 이벤트를 기다리지 않고 바로 룰렛이 시작되도록 직접 갱신
-            await loadPlayers();
         }
 
         loadPlayers();
